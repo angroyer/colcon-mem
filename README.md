@@ -46,6 +46,29 @@ behaves exactly like `parallel`.
 appending its own `-j`, but Ninja doesn't read `MAKEFLAGS` and only honors
 `CMAKE_BUILD_PARALLEL_LEVEL`, and neither reaches cargo.
 
+### Removing build files after installation
+
+For disposable builds, opt in to cleaning each successful package before its
+dependents start:
+
+    colcon build --executor mem --memory-clean-build \
+      --memory-clean-exclude astrae
+
+The exclusion list is optional. Failed or interrupted packages, CMake packages
+without an install target, and packages with multiple jobs retain their build
+directories. Cleanup is rejected with
+`--symlink-install` or a custom `--cmake-target`. It applies only to
+`colcon build`.
+
+Only use this for packages whose installed files are independent of their build
+directories. Custom installations, exported paths and shared build outputs can
+still depend on those directories even without `--symlink-install`. Check your
+downstream builds and packaging workflow first. This discards incremental build
+state and files needed by `colcon test`; rebuild without cleanup to test.
+Colcon's build result and any `compile_commands.json` are retained in a small
+package directory for its event handlers and workspace compilation database.
+Cleanup errors fail the package build.
+
 ## Limiting the whole build
 
 This extension only controls when colcon starts a package. It cannot see the

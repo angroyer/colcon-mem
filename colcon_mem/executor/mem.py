@@ -4,12 +4,15 @@
 import asyncio
 from collections import deque
 import os
+from pathlib import Path
+import shutil
 import time
 
 from colcon_core.executor import Job
 from colcon_core.executor import OnError
 from colcon_core.logging import colcon_logger
 from colcon_core.subprocess import SIGINT_RESULT
+from colcon_core.verb.build import BuildPackageArguments
 from colcon_parallel_executor.executor.parallel \
     import ParallelExecutorExtension
 
@@ -117,6 +120,97 @@ class GatedJob(Job):
             GatedJob.gate.release()
 
 
+class CleaningTask:
+    """Clean a successful build before its job completes."""
+
+    def __init__(self, task, job):
+        self.task = task
+        self.job = job
+
+    @property
+    def context(self):
+        return self.job.task_context
+
+    def set_context(self, *, context):
+        self.task.set_context(context=context)
+
+    async def __call__(self, *args, **kwargs):
+        result = await self.task(*args, **kwargs)
+        if not result and self.job.returncode in (None, 0):
+            build_dir = Path(self.job.task_context.args.build_base)
+            if not build_dir.exists():
+                return result
+            if self.job.task_context.pkg.type in (
+                'cmake', 'ros.cmake', 'ros.ament_cmake', 'ros.catkin'
+            ):
+                from colcon_cmake.task.cmake import has_target
+
+                if not (build_dir / 'CMakeCache.txt').is_file() or \
+                        not await has_target(str(build_dir), 'install'):
+                    logger.warning(
+                        "Keeping build directory for '%s': no install target",
+                        self.job.identifier)
+                    return result
+            compile_commands = build_dir / 'compile_commands.json'
+            commands = compile_commands.read_bytes() \
+                if compile_commands.is_file() else None
+            shutil.rmtree(str(build_dir))
+            if commands is not None:
+                build_dir.mkdir()
+                compile_commands.write_bytes(commands)
+            logger.info(
+                "Cleaned build directory for '%s'", self.job.identifier)
+        return result
+
+
+def _validate_cleanup(args, jobs):
+    if getattr(args, 'symlink_install', False):
+        raise ValueError(
+            '--memory-clean-build cannot be used with --symlink-install')
+    if getattr(args, 'cmake_target', None):
+        raise ValueError(
+            '--memory-clean-build requires the default CMake install target')
+
+    counts = {}
+    for job in jobs.values():
+        if not isinstance(job.task_context.args, BuildPackageArguments):
+            raise ValueError(
+                '--memory-clean-build can only be used with colcon build')
+        name = job.task_context.pkg.name
+        counts[name] = counts.get(name, 0) + 1
+
+    root = Path(args.build_base).resolve()
+    excluded = set(args.memory_clean_exclude or [])
+    for job in jobs.values():
+        package_args = job.task_context.args
+        name = job.task_context.pkg.name
+        if name in excluded:
+            continue
+        if counts[name] != 1:
+            logger.warning(
+                "Keeping build directory for '%s': multiple jobs", name)
+            continue
+        if package_args.symlink_install:
+            raise ValueError(
+                f"Cannot clean '{name}' with symlink installation")
+        if getattr(package_args, 'cmake_target', None):
+            raise ValueError(
+                f"Cannot clean '{name}' with a custom CMake target")
+        build_dir = Path(package_args.build_base)
+        if build_dir.is_symlink() or build_dir.resolve() != root / name:
+            raise ValueError(
+                f"Unsafe build directory for '{name}': {build_dir}")
+        for path in (package_args.path, package_args.install_base):
+            resolved = Path(path).resolve()
+            target = build_dir.resolve()
+            if (resolved == target or target in resolved.parents or
+                    resolved in target.parents):
+                raise ValueError(
+                    f"Cannot clean '{name}': '{path}' overlaps its build "
+                    'directory')
+        job.task = CleaningTask(job.task, job)
+
+
 class MemoryExecutorExtension(ParallelExecutorExtension):
     """Process multiple packages in parallel within a memory budget."""
 
@@ -147,8 +241,16 @@ class MemoryExecutorExtension(ParallelExecutorExtension):
             '--memory-inner-jobs', type=int, default=0, metavar='NUMBER',
             help='The maximum number of jobs make, Ninja and cargo may use '
                  "within each package, or '0' for no limit (default: 0)")
+        parser.add_argument(
+            '--memory-clean-build', action='store_true',
+            help='Remove successful package build contents after installation')
+        parser.add_argument(
+            '--memory-clean-exclude', nargs='+', default=[], metavar='PACKAGE',
+            help='Keep build directories for these packages')
 
     def execute(self, args, jobs, *, on_error=OnError.interrupt):  # noqa: D102
+        if args.memory_clean_build:
+            _validate_cleanup(args, jobs)
         if args.memory_inner_jobs:
             _limit_inner_jobs(args.memory_inner_jobs)
         if args.memory_reserve or args.memory_max:
