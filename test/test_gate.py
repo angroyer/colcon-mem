@@ -2,6 +2,9 @@
 # Licensed under the Apache License, Version 2.0
 
 import asyncio
+from types import SimpleNamespace
+
+import pytest
 
 from colcon_mem.executor import mem
 
@@ -88,5 +91,86 @@ def test_cancelled_while_waiting_reports_sigint():
         future.cancel()
         assert await future == 'SIGINT'
         assert not future.cancelled()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('outcome', ['success', 'failure', 'cancelled'])
+def test_finished_job_frees_its_estimate(monkeypatch, outcome):
+    async def run():
+        monkeypatch.setattr(mem, 'memory_available', lambda: 8 * mem.GIB)
+        gate = mem.MemoryGate(Args())
+        monkeypatch.setattr(mem.GatedJob, 'gate', gate)
+        first_job = mem.GatedJob.__new__(mem.GatedJob)
+        second_job = mem.GatedJob.__new__(mem.GatedJob)
+        finished = {first_job: asyncio.Event(), second_job: asyncio.Event()}
+
+        async def execute(job):
+            await finished[job].wait()
+            if outcome == 'failure':
+                raise RuntimeError('job failed')
+
+        monkeypatch.setattr(mem.Job, '__call__', execute)
+        first = asyncio.ensure_future(first_job())
+        second = asyncio.ensure_future(second_job())
+        await asyncio.sleep(0)
+        assert gate.running == 2
+        assert not gate._has_headroom()
+
+        if outcome == 'cancelled':
+            second.cancel()
+        else:
+            finished[second_job].set()
+        result = await asyncio.gather(second, return_exceptions=True)
+        if outcome == 'failure':
+            assert isinstance(result[0], RuntimeError)
+        elif outcome == 'cancelled':
+            assert isinstance(result[0], asyncio.CancelledError)
+
+        assert gate.running == 1
+        third = await asyncio.wait_for(gate.acquire(), 0.1)
+        assert gate.running == 2
+        gate.release(third)
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_finishing_later_job_preserves_earlier_estimate(monkeypatch):
+    async def run():
+        now = [0]
+        monkeypatch.setattr(mem, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+        monkeypatch.setattr(mem, 'memory_available', lambda: 8 * mem.GIB)
+        gate = mem.MemoryGate(Args())
+        first = await gate.acquire()
+        now[0] = 5
+        second = await gate.acquire()
+        gate.release(second)
+        monkeypatch.setattr(mem, 'memory_available', lambda: 6 * mem.GIB)
+        assert not gate._has_headroom()
+        now[0] = 21
+        assert gate._has_headroom()
+        gate.release(first)
+
+    asyncio.run(run())
+
+
+def test_releasing_expired_estimate_preserves_other_job():
+    async def run():
+        _available(8)
+        gate = mem.MemoryGate(Args())
+        first = await gate.acquire()
+        gate.settle = -1
+        assert gate._has_headroom()
+        gate.settle = 20
+        second = await gate.acquire()
+        gate.release(first)
+        assert gate.running == 1
+        third = await gate.acquire()
+        assert not gate._has_headroom()
+        gate.release(second)
+        gate.release(third)
+        assert gate.running == 0
 
     asyncio.run(run())

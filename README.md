@@ -15,7 +15,8 @@ on its own, and the OOM killer then picks a victim anywhere on the system.
 No package is started while less than 4 GiB are available; the build slows down
 instead of failing. Jobs which started within `--memory-settle` seconds are
 counted against the budget, since their memory usage isn't visible in
-`MemAvailable` yet.
+`MemAvailable` yet. A job's estimate is removed as soon as the job finishes,
+even if its settle period has not elapsed.
 
 If no job is running at all the next one is always started, so a reserve larger
 than the machine degrades to one package at a time rather than never finishing.

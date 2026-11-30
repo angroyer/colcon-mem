@@ -76,7 +76,7 @@ class MemoryGate:
 
     def _has_headroom(self):
         now = time.monotonic()
-        while self.started and now - self.started[0] > self.settle:
+        while self.started and now - self.started[0][0] > self.settle:
             self.started.popleft()
         # a recently started job hasn't grown into its footprint yet
         # and is therefore not reflected in the available memory
@@ -91,11 +91,15 @@ class MemoryGate:
             await asyncio.sleep(1)
         # no await between the check and the bookkeeping, otherwise every
         # ready job passes the same check before any of them is accounted for
-        self.started.append(time.monotonic())
+        started = (time.monotonic(), object())
+        self.started.append(started)
         self.running += 1
+        return started
 
-    def release(self):
+    def release(self, started):
         """Account for a job which is no longer running."""
+        if started in self.started:
+            self.started.remove(started)
         self.running -= 1
 
 
@@ -106,7 +110,7 @@ class GatedJob(Job):
 
     async def __call__(self, *args, **kwargs):  # noqa: D102
         try:
-            await GatedJob.gate.acquire()
+            started = await GatedJob.gate.acquire()
         except asyncio.CancelledError:
             # Job maps a cancellation to the same result, and the executor
             # collects results with .result() which would re-raise instead
@@ -114,7 +118,7 @@ class GatedJob(Job):
         try:
             return await super().__call__(*args, **kwargs)
         finally:
-            GatedJob.gate.release()
+            GatedJob.gate.release(started)
 
 
 class MemoryExecutorExtension(ParallelExecutorExtension):
